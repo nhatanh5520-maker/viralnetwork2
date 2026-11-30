@@ -13,13 +13,82 @@ export function checkGrid(grid){
  for(const row of grid.slice(1)){const id=String(row[idCol]??'');if(!id||ids.has(id)||!Array.isArray(row))throw Error('ID chấm công trống hoặc trùng.');ids.add(id);}
  return grid;
 }
+const blocker=(code,label)=>({code,label});
+/**
+ * Why a row cannot leave Supabase yet, or null when it may (same rules as before, never looser):
+ * a date before today, check-in and check-out present and valid, stored minutes valid,
+ * and every attendance confirmation (office or shoot) approved.
+ */
+export function archiveBlocker(r,before=vnDay()){
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(String(r.date)))return blocker('date','Ngày công không hợp lệ');
+ if(r.date>=before)return blocker('today','Ngày hôm nay hoặc tương lai');
+ if(!r.check_in)return blocker('no_in','Thiếu giờ vào');
+ if(!r.check_out)return blocker('no_out','Thiếu giờ ra');
+ const a=new Date(r.check_in),b=new Date(r.check_out);
+ if(!Number.isFinite(+a)||!Number.isFinite(+b)||b<a)return blocker('time','Giờ vào/ra không hợp lệ');
+ if(!Number.isFinite(Number(r.work_minutes))||Number(r.work_minutes)<0)return blocker('minutes','Số phút làm việc không hợp lệ');
+ for(const [k,side] of [['in_context','giờ vào'],['out_context','giờ ra']]){
+  if(!r[k])continue;let p;
+  try{p=point(r[k]);}catch{return blocker('context','Thông tin duyệt '+side+' bị lỗi');}
+  if(p?.status!=='approved')return blocker('approval',p?.status==='needs_info'?'Chờ bổ sung thông tin ('+side+')':(p?.mode==='shoot'?'Đi quay chờ xác nhận':'Chấm công chờ xác nhận')+' ('+side+')');
+ }
+ return null;
+}
 export function archiveCandidates(grid,before=vnDay()){
- checkGrid(grid);return grid.slice(1).filter(row=>{
-  const r=object(grid[0],row),a=new Date(r.check_in),b=new Date(r.check_out);
-  if(!/^\d{4}-\d{2}-\d{2}$/.test(r.date)||r.date>=before||!r.check_in||!r.check_out||!Number.isFinite(+a)||!Number.isFinite(+b)||b<a)return false;
-  if(!Number.isFinite(Number(r.work_minutes))||Number(r.work_minutes)<0)return false;
-  try{return ['in_context','out_context'].every(k=>!r[k]||point(r[k])?.status==='approved');}catch{return false;}
- });
+ checkGrid(grid);return grid.slice(1).filter(row=>!archiveBlocker(object(grid[0],row),before));
+}
+const ISO=/^(\d{4})-(\d{2})-(\d{2})$/;
+const validDay=value=>{const m=ISO.exec(String(value||''));if(!m)return false;const d=new Date(Date.UTC(+m[1],+m[2]-1,+m[3]));return d.toISOString().slice(0,10)===value;};
+export const MAX_RANGE_DAYS=92;
+/** Validates a "Từ ngày – Đến ngày" range (YYYY-MM-DD, Vietnam calendar days). Never trusts the browser. */
+export function parseRange(from,to){
+ if(!validDay(from)||!validDay(to))throw Error('Chọn Từ ngày và Đến ngày hợp lệ (dd/mm/yyyy).');
+ if(from>to)throw Error('Từ ngày phải trước hoặc bằng Đến ngày.');
+ const days=(Date.parse(to+'T00:00:00Z')-Date.parse(from+'T00:00:00Z'))/86400000+1;
+ if(days>MAX_RANGE_DAYS)throw Error('Khoảng ngày tối đa '+MAX_RANGE_DAYS+' ngày; hiện đang chọn '+days+' ngày.');
+ return {from,to,days};
+}
+export const inRange=(date,range)=>!range||String(date)>=range.from&&String(date)<=range.to;
+export const vnDate=iso=>String(iso).replace(/^(\d{4})-(\d{2})-(\d{2})$/,'$3/$2/$1');
+const BLOCK_GROUP={today:'today',no_out:'no_out',approval:'approval'};
+/**
+ * The "Kiểm tra" result for one range. raw: the Sheet's raw grid (or null when unread / empty).
+ */
+export function archiveCheck(data,raw,range,before=vnDay()){
+ const live=data.books.main.Attendance;checkGrid(live);
+ const idCol=live[0].indexOf('id'),people=new Map(((data.books.main.Employees||[]).slice(1)).map(r=>{const p=object(data.books.main.Employees[0],r);return [String(p.telegram_id),p];}));
+ const rawMap=raw?new Map(raw.slice(1).map(r=>[String(r[raw[0].indexOf('id')]),r])):null,sameHeader=raw?hash(raw[0])===hash(live[0]):true;
+ const out={range,before,total:0,eligible:0,sheetChecked:!!rawMap,onSheet:0,outdated:0,missing:0,blocked:{today:0,no_out:0,approval:0,other:0},blockedRows:[],archivedInRange:0};
+ for(const row of live.slice(1)){
+  const r=object(live[0],row);if(!inRange(r.date,range))continue;out.total++;
+  if(rawMap){const onSheet=rawMap.get(String(row[idCol]));if(!onSheet)out.missing++;else if(sameHeader&&hash(onSheet)===hash(row))out.onSheet++;else out.outdated++;}
+  const why=archiveBlocker(r,before);
+  if(!why){out.eligible++;continue;}
+  out.blocked[BLOCK_GROUP[why.code]||'other']++;
+  const p=people.get(String(r.telegram_id));
+  out.blockedRows.push({id:String(row[idCol]),date:String(r.date),name:p?.name||'Mã '+String(r.telegram_id),department:p?.department||'',reason:why.label,code:why.code});
+ }
+ out.blockedRows.sort((a,b)=>a.name.localeCompare(b.name,'vi')||a.date.localeCompare(b.date));
+ if(out.blockedRows.length>1000){out.blockedRowsTruncated=out.blockedRows.length;out.blockedRows=out.blockedRows.slice(0,1000);}
+ if(raw&&data.attendanceArchive?.ids?.length){const archived=new Set(data.attendanceArchive.ids),dateCol=raw[0].indexOf('date');for(const r of raw.slice(1))if(archived.has(String(r[raw[0].indexOf('id')]))&&inRange(r[dateCol],range))out.archivedInRange++;}
+ return out;
+}
+/**
+ * Idempotent upsert into the raw grid keyed by attendance ID: rows of `live` whose ID is in `ids`
+ * replace the same ID in place, or are appended. Every other row (archived history included) stays as is.
+ */
+export function upsertRaw(existing,live,ids){
+ checkGrid(live);const header=live[0],idCol=header.indexOf('id');
+ if(existing){checkGrid(existing);if(hash(existing[0])!==hash(header))throw Error('Cấu trúc công trên Sheet khác Supabase. Dừng để tránh ghi lệch cột.');}
+ const rows=new Map((existing||[header]).slice(1).map(r=>[String(r[existing?existing[0].indexOf('id'):idCol]),r])),wanted=new Set(ids.map(String));
+ let added=0,updated=0,unchanged=0;
+ for(const row of live.slice(1)){
+  const id=String(row[idCol]);if(!wanted.has(id))continue;
+  const before=rows.get(id);
+  if(!before)added++;else if(hash(before)!==hash(row))updated++;else{unchanged++;continue;}
+  rows.set(id,row);
+ }
+ return {grid:[header,...rows.values()],added,updated,unchanged};
 }
 export function rawRows(grid){
  checkGrid(grid);
@@ -68,11 +137,15 @@ export function selectArchive(grid,meta){
  const m=archiveManifest(grid,meta.ids);if(m.digest!==meta.digest)throw Error('Bản lưu trữ không khớp Supabase. Không tải dữ liệu thiếu hoặc đã bị sửa.');
  const ids=new Set(meta.ids),id=grid[0].indexOf('id');return [grid[0],...grid.slice(1).filter(r=>ids.has(String(r[id])))];
 }
-export function preparePrune(data,raw,before=vnDay()){
+/**
+ * @param {any} data @param {any} raw @param {string} [before]
+ * @param {{from:string,to:string}|null} [range] only rows of this date range may leave Supabase
+ */
+export function preparePrune(data,raw,before=vnDay(),range=null){
  const live=data.books.main.Attendance;checkGrid(live);checkGrid(raw);
  const previous=data.attendanceArchive;
  if(previous)selectArchive(raw,previous);
- const eligible=archiveCandidates(live,before),ids=eligible.map(r=>String(r[live[0].indexOf('id')]));
+ const dateCol=live[0].indexOf('date'),eligible=archiveCandidates(live,before).filter(r=>inRange(r[dateCol],range)),ids=eligible.map(r=>String(r[live[0].indexOf('id')]));
  const rawMap=new Map(raw.slice(1).map(r=>[String(r[raw[0].indexOf('id')]),r]));
  if(hash(live[0])!==hash(raw[0])||eligible.some(r=>hash(rawMap.get(String(r[live[0].indexOf('id')])))!==hash(r)))throw Error('Dữ liệu công thay đổi sau khi sao chép. Chạy đồng bộ lại trước khi dọn.');
  const manifest=archiveManifest(raw,[...(previous?.ids||[]),...ids]);
@@ -81,8 +154,8 @@ export function preparePrune(data,raw,before=vnDay()){
  // Derived HR view is rebuilt from live + archive; never leave stale bulk copies in the hot state.
  if(next.books.main['Chấm công HR'])next.books.main['Chấm công HR']=next.books.main['Chấm công HR'].slice(0,1);
  const archived=selectArchive(raw,manifest);
- next.attendanceArchive={schema:1,sheetId:ATTENDANCE_SHEET_ID,rawSheet:RAW_SHEET,...manifest,summary:archiveSummary(archived),before,archivedAt:new Date().toISOString()};
- return {next,moved:ids.length,retained:next.books.main.Attendance.length-1,archived:manifest.ids.length};
+ next.attendanceArchive={schema:1,sheetId:ATTENDANCE_SHEET_ID,rawSheet:RAW_SHEET,...manifest,summary:archiveSummary(archived),before,...(range?{range:{from:range.from,to:range.to}}:{}),archivedAt:new Date().toISOString()};
+ return {next,ids,moved:ids.length,retained:next.books.main.Attendance.length-1,archived:manifest.ids.length};
 }
 let archiveCache;
 async function sheetsClient(write=false,env=process.env){
@@ -119,19 +192,41 @@ export function overlayAttendance(data,archive){
   return output;
  }};
 }
-export async function syncAttendanceSheet(data){
- const archive=await loadAttendanceArchive(data),grid=mergeGrid(data.books.main.Attendance,archive),report=reportRows(grid,data.books.main.Employees),raw=rawRows(grid);
- const request=await sheetsClient(true),meta=await request(ATTENDANCE_SHEET_ID+'?fields=sheets(properties)');
- const getSheet=name=>meta.sheets.find(s=>s.properties.title===name)?.properties;
+async function rawValues(request){
+ const range=encodeURIComponent("'"+RAW_SHEET+"'!A1:C50002"),result=await request(ATTENDANCE_SHEET_ID+'/values/'+range+'?valueRenderOption=UNFORMATTED_VALUE');
+ if((result.values||[]).length>=50002)throw Error('Kho công vượt giới hạn đọc; cần mở rộng trước khi tiếp tục.');return result.values||[];
+}
+/** Raw tab → grid; null when the tab is still empty (first sync). Anything else unreadable stops the run. */
+export function parseRawOrEmpty(values){
+ const filled=(values||[]).filter(r=>(r||[]).some(v=>String(v??'').trim()));
+ if(!filled.length||filled.length===1&&String(values[0]?.[0])==='ID chấm công')return null;
+ return parseRaw(values);
+}
+export async function readRawSheet({request}={}){return parseRawOrEmpty(await rawValues(request||await sheetsClient()));}
+async function writeTab(request,sheet,values){
+ if(sheet.gridProperties.rowCount<values.length||sheet.gridProperties.columnCount<values[0].length)await request(ATTENDANCE_SHEET_ID+':batchUpdate',{requests:[{updateSheetProperties:{properties:{sheetId:sheet.sheetId,gridProperties:{rowCount:Math.max(sheet.gridProperties.rowCount,values.length),columnCount:Math.max(sheet.gridProperties.columnCount,values[0].length)}},fields:'gridProperties.rowCount,gridProperties.columnCount'}}]});
+ for(let i=0;i<values.length;i+=100){const chunk=values.slice(i,i+100);await request(ATTENDANCE_SHEET_ID+':batchUpdate',{requests:[{updateCells:{start:{sheetId:sheet.sheetId,rowIndex:i,columnIndex:0},rows:chunk.map(r=>({values:r.map(v=>({userEnteredValue:typeof v==='number'?{numberValue:v}:{stringValue:String(v??'')}}))})),fields:'userEnteredValue'}}]});}
+}
+/**
+ * Copies the live rows of one date range to the Sheet (both tabs, same columns as before).
+ * Upsert by attendance ID: re-running never duplicates rows. Rows outside the range and archived
+ * history stay untouched. The raw tab is read back and compared before returning.
+ */
+export async function syncAttendanceRange(data,range,{request}={}){
+ request=request||await sheetsClient(true);
+ const meta=await request(ATTENDANCE_SHEET_ID+'?fields=sheets(properties)'),getSheet=name=>meta.sheets.find(s=>s.properties.title===name)?.properties;
  const reportSheet=getSheet('Chấm công'),rawSheet=getSheet(RAW_SHEET);
  if(!reportSheet||!rawSheet)throw Error('Thiếu tab Chấm công hoặc Dữ liệu gốc. Dừng để tránh ghi nhầm.');
- if(grid.length>50000||raw.some(r=>String(r[1]).length>49000))throw Error('Dữ liệu vượt giới hạn Sheet; chưa xóa dữ liệu.');
- for(const [sheet,values] of [[reportSheet,report],[rawSheet,raw]]){
-  if(sheet.gridProperties.rowCount<values.length||sheet.gridProperties.columnCount<values[0].length)await request(ATTENDANCE_SHEET_ID+':batchUpdate',{requests:[{updateSheetProperties:{properties:{sheetId:sheet.sheetId,gridProperties:{rowCount:Math.max(sheet.gridProperties.rowCount,values.length),columnCount:Math.max(sheet.gridProperties.columnCount,values[0].length)}},fields:'gridProperties.rowCount,gridProperties.columnCount'}}]});
-  for(let i=0;i<values.length;i+=100){const chunk=values.slice(i,i+100);await request(ATTENDANCE_SHEET_ID+':batchUpdate',{requests:[{updateCells:{start:{sheetId:sheet.sheetId,rowIndex:i,columnIndex:0},rows:chunk.map(r=>({values:r.map(v=>({userEnteredValue:typeof v==='number'?{numberValue:v}:{stringValue:String(v??'')}}))})),fields:'userEnteredValue'}}]});}
- }
+ const existing=parseRawOrEmpty(await rawValues(request));
+ if(data.attendanceArchive?.ids?.length){if(!existing)throw Error('Sheet chưa có công đã lưu trữ trước đây. Dừng để tránh mất lịch sử.');selectArchive(existing,data.attendanceArchive);}
+ const live=data.books.main.Attendance;checkGrid(live);
+ const dateCol=live[0].indexOf('date'),idCol=live[0].indexOf('id'),ids=live.slice(1).filter(r=>inRange(r[dateCol],range)).map(r=>String(r[idCol]));
+ const merged=upsertRaw(existing,live,ids),raw=rawRows(merged.grid);
+ if(merged.grid.length>50000||raw.some(r=>String(r[1]).length>49000))throw Error('Dữ liệu vượt giới hạn Sheet; chưa xóa dữ liệu.');
+ await writeTab(request,reportSheet,reportRows(merged.grid,data.books.main.Employees));
+ await writeTab(request,rawSheet,raw);
  // Read back every original value before allowing any deletion.
- const verified=await readRawAttendance();
- if(hash(verified)!==hash(grid))throw Error('Đối chiếu bản gốc thất bại. Không dọn Supabase.');
- return {grid,rows:grid.length-1};
+ const verified=parseRaw(await rawValues(request));
+ if(hash(verified)!==hash(merged.grid))throw Error('Đối chiếu bản gốc thất bại. Không dọn Supabase.');
+ return {grid:verified,ids,synced:ids.length,added:merged.added,updated:merged.updated,unchanged:merged.unchanged,rows:verified.length-1};
 }

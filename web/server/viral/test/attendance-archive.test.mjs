@@ -59,3 +59,104 @@ test('actual monthly performance and attendance reports stay identical after arc
  assert.equal(JSON.stringify(runtime.run('fieldAttendanceReport',['supabase','2026-10'])),JSON.stringify(beforeReport));
  view.strip(runtime.data);assert.equal(runtime.data.books.main.Attendance.length,1);
 });
+
+// ---- Khoảng ngày: kiểm tra, đồng bộ và chuyển theo "Từ ngày – Đến ngày" ----
+import {archiveBlocker,archiveCheck,parseRange,upsertRaw,syncAttendanceRange,parseRawOrEmpty} from '../attendance-archive.mjs';
+const ctx=(status,mode='office')=>JSON.stringify({status,mode});
+const at=(id,date,{tg='123',out=true,inCtx='',outCtx=''}={})=>[id,tg,date,date+'T01:00:00Z',out?date+'T10:00:00Z':'',450,0,inCtx,outCtx];
+function rangeData(){
+ return {books:{main:{Employees:[['telegram_id','name','department'],['123','Nguyễn An','Content'],['456','Trần Bình','Media']],
+  Attendance:[h,at('oct01','2026-10-01'),at('oct15','2026-10-15',{tg:'456'}),at('oct20-open','2026-10-20',{out:false}),at('oct21-shoot','2026-10-21',{tg:'456',inCtx:ctx('pending','shoot')}),
+   at('oct22-office','2026-10-22',{outCtx:ctx('pending')}),at('oct23-info','2026-10-23',{inCtx:ctx('needs_info')}),at('oct24-bad','2026-10-24',{inCtx:'{'}),at('nov02','2026-11-02'),at('nov30-today','2026-11-30')]}}};
+}
+
+test('blocker reasons match the unchanged eligibility rule exactly',()=>{
+ const data=rangeData(),grid=data.books.main.Attendance,obj=r=>Object.fromEntries(h.map((k,i)=>[k,r[i]]));
+ const reasons=Object.fromEntries(grid.slice(1).map(r=>[r[0],archiveBlocker(obj(r),'2026-11-30')]));
+ assert.equal(reasons.oct01,null);assert.equal(reasons['oct20-open'].code,'no_out');assert.equal(reasons['nov30-today'].code,'today');
+ assert.equal(reasons['oct21-shoot'].label,'Đi quay chờ xác nhận (giờ vào)');assert.equal(reasons['oct22-office'].label,'Chấm công chờ xác nhận (giờ ra)');
+ assert.equal(reasons['oct23-info'].label,'Chờ bổ sung thông tin (giờ vào)');assert.equal(reasons['oct24-bad'].code,'context');
+ // archiveCandidates is exactly "no blocker", and the original fixture still behaves the same.
+ assert.deepEqual(archiveCandidates(grid,'2026-11-30').map(r=>r[0]),['oct01','oct15','nov02']);
+ for(const r of fixture().books.main.Attendance.slice(1))assert.equal(!archiveBlocker(obj(r),'2026-10-27'),r[0]==='done');
+});
+
+test('date range is validated on the server: order, real dates, at most 92 days',()=>{
+ assert.deepEqual(parseRange('2026-10-01','2026-10-31'),{from:'2026-10-01',to:'2026-10-31',days:31});
+ assert.equal(parseRange('2026-09-01','2026-12-01').days,92);
+ assert.throws(()=>parseRange('2026-09-01','2026-12-02'),/tối đa 92 ngày/);
+ assert.throws(()=>parseRange('2026-11-30','2026-11-01'),/Từ ngày phải trước/);
+ assert.throws(()=>parseRange('2026-02-31','2026-03-01'),/hợp lệ/);
+ assert.throws(()=>parseRange('01/11/2026','30/11/2026'),/hợp lệ/);assert.throws(()=>parseRange(undefined,'2026-11-01'));
+});
+
+test('check: counts in range, Sheet presence, eligible and blocked rows with names',()=>{
+ const data=rangeData(),live=data.books.main.Attendance;
+ const raw=[h,live[1],[...live[2]].map((v,i)=>i===5?999:v)]; // oct01 identical, oct15 outdated
+ const c=archiveCheck(data,raw,parseRange('2026-10-01','2026-10-31'),'2026-11-30');
+ assert.equal(c.total,7);assert.equal(c.onSheet,1);assert.equal(c.outdated,1);assert.equal(c.missing,5);assert.equal(c.eligible,2);
+ assert.deepEqual(c.blocked,{today:0,no_out:1,approval:3,other:1});
+ assert.deepEqual(c.blockedRows.map(r=>[r.name,r.date]),[['Nguyễn An','2026-10-20'],['Nguyễn An','2026-10-22'],['Nguyễn An','2026-10-23'],['Nguyễn An','2026-10-24'],['Trần Bình','2026-10-21']]);
+ const nov=archiveCheck(data,null,parseRange('2026-11-01','2026-11-30'),'2026-11-30');
+ assert.equal(nov.total,2);assert.equal(nov.sheetChecked,false);assert.equal(nov.blocked.today,1);assert.equal(nov.eligible,1);
+});
+
+test('upsert by attendance ID is idempotent, keeps other rows and rejects a changed column layout',()=>{
+ const live=rangeData().books.main.Attendance,ids=['oct01','oct15'];
+ const first=upsertRaw(null,live,ids);assert.deepEqual(first.grid.map(r=>r[0]),['id','oct01','oct15']);assert.equal(first.added,2);
+ const again=upsertRaw(first.grid,live,ids);assert.deepEqual(again.grid,first.grid);assert.deepEqual([again.added,again.updated,again.unchanged],[0,0,2]);
+ const edited=structuredClone(live);edited[1][5]=500;
+ const upd=upsertRaw(first.grid,edited,['oct01','nov02']);
+ assert.deepEqual(upd.grid.map(r=>r[0]),['id','oct01','oct15','nov02'],'updated in place, new row appended');assert.equal(upd.grid[1][5],500);assert.deepEqual([upd.added,upd.updated],[1,1]);
+ assert.throws(()=>upsertRaw([[...h,'extra'],[...live[1],'x']],live,ids),/Cấu trúc công/);
+});
+
+/** In-memory Google Sheet with the "Chấm công" and "Dữ liệu gốc" tabs. */
+function fakeSheet({corruptReadback=false}={}){
+ const tabs={'Chấm công':{sheetId:1,cells:[]},'Dữ liệu gốc':{sheetId:2,cells:[]}},calls=[];
+ const byId=id=>Object.values(tabs).find(t=>t.sheetId===id);
+ const request=async(path,body)=>{
+  calls.push({path,body});
+  if(path.includes('?fields=sheets(properties)'))return {sheets:Object.entries(tabs).map(([title,t])=>({properties:{title,sheetId:t.sheetId,gridProperties:{rowCount:Math.max(1000,t.cells.length),columnCount:26}}}))};
+  if(path.includes('/values/')){const values=structuredClone(tabs['Dữ liệu gốc'].cells);if(corruptReadback&&values[2])values[2][1]='[]';return {values};}
+  for(const r of body?.requests||[])if(r.updateCells){const t=byId(r.updateCells.start.sheetId);r.updateCells.rows.forEach((row,i)=>{t.cells[r.updateCells.start.rowIndex+i]=row.values.map(v=>v.userEnteredValue.numberValue??v.userEnteredValue.stringValue);});}
+  return {};
+ };
+ return {request,tabs,calls,raw:()=>parseRawOrEmpty(tabs['Dữ liệu gốc'].cells)};
+}
+
+test('sync copies only the range, twice without duplicates, and keeps earlier rows',async()=>{
+ const data=rangeData(),sheet=fakeSheet();
+ const oct=await syncAttendanceRange(data,parseRange('2026-10-01','2026-10-31'),{request:sheet.request});
+ assert.equal(oct.synced,7);assert.equal(oct.added,7);assert.equal(sheet.raw().length-1,7);
+ const repeat=await syncAttendanceRange(data,parseRange('2026-10-01','2026-10-31'),{request:sheet.request});
+ assert.deepEqual([repeat.added,repeat.updated,repeat.unchanged],[0,0,7]);assert.equal(sheet.raw().length-1,7,'no duplicate rows');
+ const nov=await syncAttendanceRange(data,parseRange('2026-11-01','2026-11-30'),{request:sheet.request});
+ assert.equal(nov.synced,2,'today is copied too (copy only)');assert.equal(sheet.raw().length-1,9);
+ assert.equal(sheet.tabs['Chấm công'].cells.length,10,'report tab keeps its columns and has one row per record');
+ assert.deepEqual(sheet.tabs['Chấm công'].cells[0],REPORT_HEADERS_EXPECTED);
+});
+const REPORT_HEADERS_EXPECTED=['Ngày','Mã NV','Họ tên','Bộ phận','Giờ vào','Giờ ra','Muộn (phút)','Làm việc (phút)','Địa điểm','Trạng thái duyệt','Ghi chú','ID chấm công','Telegram ID'];
+
+test('archive in a range: write, read back, then remove only verified eligible rows of that range',async()=>{
+ const data=rangeData(),sheet=fakeSheet(),range=parseRange('2026-10-01','2026-10-31');
+ const copied=await syncAttendanceRange(data,range,{request:sheet.request});
+ const result=preparePrune(data,copied.grid,'2026-11-30',range);
+ assert.deepEqual(result.ids.sort(),['oct01','oct15']);assert.equal(result.moved,2);
+ const left=result.next.books.main.Attendance.slice(1).map(r=>r[0]);
+ assert.ok(left.includes('nov02'),'eligible rows outside the range stay');assert.ok(left.includes('oct20-open')&&left.includes('oct21-shoot'),'blocked rows stay');
+ assert.deepEqual(result.next.attendanceArchive.range,{from:'2026-10-01',to:'2026-10-31'});
+ // Next month: earlier archived rows must still be on the Sheet, and are never rewritten.
+ const nov=await syncAttendanceRange(result.next,parseRange('2026-11-01','2026-11-30'),{request:sheet.request});
+ const second=preparePrune(result.next,nov.grid,'2026-11-30',parseRange('2026-11-01','2026-11-30'));
+ assert.deepEqual(second.ids,['nov02']);assert.equal(second.archived,3);
+ assert.deepEqual(selectArchive(nov.grid,second.next.attendanceArchive).slice(1).map(r=>r[0]).sort(),['nov02','oct01','oct15']);
+});
+
+test('a bad read-back stops before anything is removed; a missing archive on the Sheet stops the sync',async()=>{
+ const data=rangeData(),range=parseRange('2026-10-01','2026-10-31');
+ await assert.rejects(syncAttendanceRange(data,range,{request:fakeSheet({corruptReadback:true}).request}),/Dữ liệu gốc đã thay đổi|Đối chiếu/);
+ const sheet=fakeSheet(),copied=await syncAttendanceRange(data,range,{request:sheet.request}),pruned=preparePrune(data,copied.grid,'2026-11-30',range);
+ await assert.rejects(syncAttendanceRange(pruned.next,range,{request:fakeSheet().request}),/công đã lưu trữ/);
+ const stale=structuredClone(copied.grid);stale[1][5]=1;assert.throws(()=>preparePrune(data,stale,'2026-11-30',range));
+});
