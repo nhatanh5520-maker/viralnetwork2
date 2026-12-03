@@ -115,5 +115,8 @@
   "exportChannelMetrics",
   "editSchedule",
   "editScheduleToday",
-  "assignProductionCrew"
+  "assignProductionCrew",
+  "setProductionContentType",
+  "decideScriptReview",
+  "setProductionScriptReview"
 ]
