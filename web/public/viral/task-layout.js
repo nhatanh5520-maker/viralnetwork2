@@ -3,11 +3,11 @@ globalThis.ViralTaskLayout={
  production(x={}){
   const stage=String(x.stage||''),edit=Math.max(0,Math.min(100,Number(x.editor_progress)||0));
   if(['ready','published'].includes(stage)||x.final_delivery_status==='completed'&&x.final_url)return {percent:100,label:stage==='published'?'Đã đăng':'Đã gửi hoàn thành Video Final'};
-  if(x.idea_approval!=='Duyệt')return {percent:0,label:x.idea_approval==='Không duyệt'?'Idea cần chỉnh sửa theo phản hồi':'Đang chờ duyệt Idea'};
+  if(x.idea_approval!=='Duyệt')return {percent:0,label:'Đã tạo task · Chuẩn bị kịch bản / quay'};
   const handoff=!!(x.editor_received_at||x.editor_handoff_at)||['edit','review','revision'].includes(stage);
   if(handoff){if(stage==='revision')return {percent:Math.round(60+.3*edit),label:'Editor đang chỉnh sửa'+(edit?' · '+edit+'% phần dựng':'')};if(x.final_url||stage==='review')return {percent:90,label:'Đã có link Final · Chờ gửi hoàn thành'};return {percent:Math.round(60+.3*edit),label:edit?'Đang edit · Editor hoàn thành '+edit+'%':'Đã bàn giao tư liệu · Đang chờ edit'};}
   if(x.raw_url||x.script_url||x.vj_script_started_at)return {percent:40,label:x.raw_url?'Đã có Raw · Chờ bàn giao cho Editor':stage==='shoot'?'Đang quay / chờ bàn giao Raw':'Đang làm kịch bản / chuẩn bị quay'};
-  return {percent:20,label:'Idea đã duyệt · Chuẩn bị kịch bản / quay'};
+  return {percent:20,label:'Đã tạo task · Chuẩn bị kịch bản / quay'};
  },
  group(t={}){
   if(['done','completed'].includes(String(t.status)))return 'done';

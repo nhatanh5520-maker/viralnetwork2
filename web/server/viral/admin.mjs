@@ -41,10 +41,11 @@ export function adminChange(input,user,emails,body){
   const id=String(body.id||'');if(!id||id.length>150)throw Error('Mã Idea không hợp lệ.');
   if(body.action==='idea')result=rt.run('updateProductionIdea',['supabase',id,String(body.values?.title||''),String(body.values?.brief||''),crypto.randomUUID()]);
   if(body.action==='assign')result=rt.run('assignProduction',['supabase',id,body.values]);
-  if(['delete','restore'].includes(body.action))vm.runInContext('ideaDeleteAllowed_=function(){return true;};',rt.context,{timeout:5000});
+  if(['delete','restore'].includes(body.action))vm.runInContext('ideaDeleteAllowed_=function(){return true;};leaderProductionDelete_=function(){return true;};',rt.context,{timeout:5000});
   if(body.action==='delete'){
    const item=asRows(rt.data.books.main.ProductionItems).find(x=>String(x.id)===id);
-   if(!item||item.stage!=='brief'||item.idea_approval==='Duyệt')throw Error('Admin chỉ đưa Idea chưa duyệt vào thùng rác.');
+   // The Idea step no longer exists: admin may trash a task that has not been shot yet (no Raw / Final).
+   if(!item||item.stage==='deleted'||String(item.raw_url||'').trim()||String(item.final_url||'').trim()||!(item.stage==='brief'||vm.runInContext('piEarlyTask_',rt.context)(item)))throw Error('Admin chỉ đưa vào thùng rác task chưa có Raw / Final.');
    result=rt.run('deleteProductionIdea',['supabase',id,reason]);
   }
   if(body.action==='restore')result=rt.run('restoreProductionIdea',['supabase',id]);

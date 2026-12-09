@@ -21,7 +21,8 @@ const rows=(a,name)=>{const t=a.data.books.main[name]||[[]],h=t[0];return t.slic
 const row=(a,id)=>rows(a,'ProductionItems').find(r=>String(r.id)===String(id));
 const notes=a=>rows(a,'Notifications').map(n=>({to:String(n.telegram_id),text:String(n.message)}));
 const create=(a,over)=>a.as(LC)('createProductionItem',base(over)).item;
-const approveIdea=(a,id)=>a.as(LC)('decideProductionApproval',id,'idea_approval','Duyệt','');
+// Ideas are approved automatically at creation (no Idea step any more).
+const approveIdea=()=>{};
 const url=s=>'https://example.com/'+s;
 
 // ===== Phần A: Dạng Nội Dung =====
@@ -53,7 +54,7 @@ test('editing the idea title keeps the Booking prefix; Telegram messages carry t
  assert.ok(notes(a).some(n=>n.text.includes('Booking - Review quán cà phê X')),'creation notifications use the prefixed name');
  const r=a.as(LC)('updateProductionIdea',x.id,'Review quán Y','Thử lại',rid());assert.equal(r.item.title,'Booking - Review quán Y');
  const again=a.as(LC)('updateProductionIdea',x.id,'Booking - Review quán Z','Thử lại 2',rid());assert.equal(again.item.title,'Booking - Review quán Z');
- assert.ok(notes(a).some(n=>n.text.includes('Booking - Review quán Z')),'resubmission message uses the prefixed name');
+ assert.ok(rows(a,'Tasks').some(t=>String(t.title).includes('Booking - Review quán Z')),'Công việc carries the edited, prefixed name');
 });
 
 test('old rows: type inferred on read only; filter "Dạng nội dung" works',()=>{

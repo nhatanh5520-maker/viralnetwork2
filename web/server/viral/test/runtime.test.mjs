@@ -15,7 +15,7 @@ test('single check-in/out and lunch exclusion retain current rules',()=>{const d
 test('VJ to Editor workflow preserves handoff, progress and completion',()=>{
  let data=fixture();const run=(employee,method,...args)=>{const rt=createRuntime(data,{employeeId:employee},{BOT_TOKEN:'test'});const out=rt.run(method,['supabase',...args]);data=rt.data;return out;};
  const id=run('1001','createProductionItem',structuredClone(item)).item.id;
- run('1001','decideProductionApproval',id,'idea_approval','Duyệt','');run('1004','startVJScript',id);
+ run('1004','startVJScript',id);
  run('1004','saveProductionAsset',id,'script_url','https://example.com/script');run('1004','saveProductionAsset',id,'raw_url','https://example.com/raw');
  run('1004','handoffProductionAssets',id);run('1002','setEditorProgress',id,50);run('1002','saveProductionAsset',id,'final_url','https://example.com/final');const out=run('1002','completeProductionFinal',id);assert.equal(out.item.stage,'ready');
 });

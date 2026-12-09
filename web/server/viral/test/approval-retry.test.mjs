@@ -1,7 +1,8 @@
+import {asWaitingIdea} from './legacy-idea.mjs';
 import test from 'node:test';import assert from 'node:assert/strict';
 import {withIdeaApprovalRetry,ViralVersionConflict} from '../approval-retry.mjs';
 import {initializeData,createRuntime} from '../runtime.mjs';
-function fixture(){const data=initializeData(),h=data.books.main.Employees[0];for(const [id,role,job] of [['1001','leader','Content'],['1002','employee','Editor'],['1004','employee','VJ'],['1005','leader','Content']])data.books.main.Employees.push(h.map(k=>({telegram_id:id,name:'Người '+id,department:job,job_title:job,role,active:'true'}[k]||'')));const rt=createRuntime(data,{employeeId:'1001'});rt.run('createProductionItem',['supabase',{project:'DA002 - Đà Nẵng Daily',title:'Idea test',brief:'Quay thử',vj_id:'1004',editor_id:'1002',approver_id:'1001',request_id:'approval-retry-test-123456'}]);return rt.data;}
+function fixture(){const data=initializeData(),h=data.books.main.Employees[0];for(const [id,role,job] of [['1001','leader','Content'],['1002','employee','Editor'],['1004','employee','VJ'],['1005','leader','Content']])data.books.main.Employees.push(h.map(k=>({telegram_id:id,name:'Người '+id,department:job,job_title:job,role,active:'true'}[k]||'')));const rt=createRuntime(data,{employeeId:'1001'});rt.run('createProductionItem',['supabase',{project:'DA002 - Đà Nẵng Daily',title:'Idea test',brief:'Quay thử',vj_id:'1004',editor_id:'1002',approver_id:'1001',request_id:'approval-retry-test-123456'}]);return asWaitingIdea(rt.data,'approval-retry-test-123456',{approver:'1001'});}
 const args=['supabase','approval-retry-test-123456','idea_approval','Duyệt',''];
 test('a scheduler version rejection reloads latest data and commits exactly one approval with its notifications',async()=>{
  let current=fixture(),calls=0,commits=0;
