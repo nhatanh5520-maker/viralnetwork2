@@ -131,7 +131,7 @@ tasksView=function(){
  for(const review of queue||[]){
   if(review.operational_kind)continue;
   if(review.production_id){const found=tasks.find(t=>String(t.production_id)===String(review.production_id));if(found){found._review=review;continue;}
-   const production=(state.productionItems||[]).find(x=>String(x.id)===String(review.production_id));tasks.push({...review,status:'open',assignee_id:mine,_review:review,production_item:production||{id:review.production_id,project:review.project,stage:'brief'},category:'Duyệt Idea',quantity:1,weight:1});
+   const production=(state.productionItems||[]).find(x=>String(x.id)===String(review.production_id));tasks.push({...review,status:'open',assignee_id:mine,_review:review,production_item:production||{id:review.production_id,project:review.project,stage:'brief'},category:({idea:'Duyệt Idea',script:'Duyệt kịch bản',content:'Duyệt Final Content',media:'Duyệt Final Media',vj:'VJ duyệt Final'})[review.kind]||'Cần duyệt',quantity:1,weight:1});
   }else{const found=tasks.find(t=>String(t.id)===String(review.id));if(!found)tasks.push({...review,status:'open',assignee_id:mine,_genericReview:true,category:'Xác nhận công việc',quantity:1,weight:1});}
  }
  const groups=[['waiting','Chờ thực hiện'],['active','Đang thực hiện'],['done','Hoàn thành']],cancelled=tasks.filter(t=>ViralTaskLayout.group(t)==='cancelled');

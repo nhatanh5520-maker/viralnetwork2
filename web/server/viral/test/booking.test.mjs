@@ -85,9 +85,10 @@ test('reading the booking screen never changes stored data',()=>{
  const a=app();const before=JSON.stringify(a.data);a.as(VJ)('bookingScreen');a.as(DIR)('bookingScreen');assert.equal(JSON.stringify(a.data),before);
 });
 
-test('normal (non-booking) production keeps the original rules',()=>{
+test('normal (non-booking) production: no Idea reviewer needed, no Booking prefix, Idea approved at creation',()=>{
  const a=app();
- assert.throws(()=>a.as(LEAD)('createProductionItem',{project:'VN - Viral',title:'Video thường',brief:'b',vj_id:VJ,editor_id:ED,approver_id:'',request_id:rid()}),/Leader/);
+ const x=a.as(LEAD)('createProductionItem',{project:'VN - Viral',title:'Video thường',brief:'b',vj_id:VJ,editor_id:ED,approver_id:'',request_id:rid()}).item;
+ assert.equal(x.title,'Video thường');assert.equal(x.content_type,'channel');assert.equal(x.idea_approval,'Duyệt');assert.equal(x.stage,'shoot');
 });
 
 test('scheduler reminds CC/VJ 48h after publishing, once per day, only in working hours',()=>{
