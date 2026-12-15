@@ -107,3 +107,21 @@ test('scheduler reminds CC/VJ 48h after publishing, once per day, only in workin
  const keys=a.data.books.main.Notifications.slice(1).map(r=>String(r[1])).filter(k=>k.includes(':metrics_reminder:'));
  for(const k of keys)assert.doesNotMatch(k,/\d{4}-\d{2}-\d{2}/,'reminder key must not contain a date');
 });
+
+test('Booking "VJ tự dựng": VJ completes after the Account approved the script; metrics reminder 48h later',()=>{
+ const a=app();const b=a.as(ACC)('createBooking',input()).bookings[0];
+ const switched=a.as(ACC)('setProductionEditMode',b.production_id,{edit_mode:'self'});
+ assert.equal(switched.item.edit_mode,'self');assert.deepEqual([...switched.item.editor_ids],[]);
+ assert.throws(()=>a.as(VJ)('completeSelfEditedProduction',b.production_id,{}),/duyệt kịch bản/,'Booking script must be approved first');
+ a.as(CC)('saveProductionAsset',b.production_id,'script_url','https://example.com/s');a.as(ACC)('reviewBookingScript',b.id,'approve','',a.as(ACC)('bookingScreen').bookings[0].script_url);
+ a.as(VJ)('completeSelfEditedProduction',b.production_id,{link:'https://www.tiktok.com/@viral/video/9'});
+ const s=a.as(ACC)('bookingScreen').bookings[0];assert.equal(s.status,'metrics');assert.ok(s.published_at);assert.equal(s.tiktok_url,'https://www.tiktok.com/@viral/video/9');
+ const items=a.data.books.main.ProductionItems,h=items[0],row=items.find(r=>String(r[0])===b.production_id);row[h.indexOf('published_at')]=new Date(Date.now()-72*3600000).toISOString();
+ const rt=createRuntime(a.data,null,{BOT_TOKEN:'t'});rt.run('v16Scheduler',[],true);a.data=rt.data;
+ const hour=Number(new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Ho_Chi_Minh',hour:'2-digit',hourCycle:'h23'}).format(new Date()));
+ const reminders=notes(a.data).filter(n=>/NHẮC NHẬP SỐ LIỆU/.test(n.text)).length;
+ if(hour>=8&&hour<20)assert.ok(reminders>=1,'metrics reminder after 2 days');else assert.equal(reminders,0,'no reminders at night');
+ // An accepted Booking cannot be reopened.
+ a.as(VJ)('submitBookingMetrics',b.id,{views:'1000',likes:'10',comments:'1',shares:'0'});a.as(ACC)('acceptBooking',b.id);
+ assert.throws(()=>a.as(LEAD)('reopenSelfEditedProduction',b.production_id,'Sửa lại video'),/nghiệm thu/);
+});
