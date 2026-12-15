@@ -118,5 +118,8 @@
   "assignProductionCrew",
   "setProductionContentType",
   "decideScriptReview",
-  "setProductionScriptReview"
+  "setProductionScriptReview",
+  "completeSelfEditedProduction",
+  "reopenSelfEditedProduction",
+  "setProductionEditMode"
 ]
