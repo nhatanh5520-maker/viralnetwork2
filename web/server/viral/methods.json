@@ -121,5 +121,9 @@
   "setProductionScriptReview",
   "completeSelfEditedProduction",
   "reopenSelfEditedProduction",
-  "setProductionEditMode"
+  "setProductionEditMode",
+  "convertToSelfEdit",
+  "convertToSelfEditBatch",
+  "selfSwitchCandidates",
+  "acceptEditorRaw"
 ]
