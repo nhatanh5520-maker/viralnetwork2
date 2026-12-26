@@ -2,6 +2,29 @@ import {createHash} from 'node:crypto';
 
 export const ATTENDANCE_SHEET_ID='1VNqrBFuLrte3zju7d0MzPoft0yzJwN8pHveJVh2t84w';
 export const RAW_SHEET='Dữ liệu gốc';
+export const REPORT_SHEET='Chấm công';
+/**
+ * Tab names are compared after Unicode NFC normalization, trimming and case folding. Vietnamese
+ * accents are kept: "Dữ liệu gốc" never matches "Du lieu goc" or another tab.
+ */
+export const tabKey=name=>String(name??'').normalize('NFC').trim().toLocaleLowerCase('vi');
+/** Finds the wanted tabs in a spreadsheets.get answer. Returns real titles/properties and what is missing. */
+export function matchTabs(meta,wanted,sheetId=ATTENDANCE_SHEET_ID){
+ const sheets=(meta?.sheets||[]).map(s=>s.properties).filter(Boolean),titles=sheets.map(p=>String(p.title??''));
+ const found={},missing=[],duplicates=[];
+ for(const name of wanted){
+  const hits=sheets.filter(p=>tabKey(p.title)===tabKey(name));
+  if(!hits.length)missing.push(name);else if(hits.length>1)duplicates.push({name,titles:hits.map(p=>String(p.title))});else found[name]=hits[0];
+ }
+ return {sheetId,fileName:String(meta?.properties?.title||''),titles,found,missing,duplicates};
+}
+const quoted=list=>list.length?list.map(t=>'"'+t+'"').join(', '):'(không có tab nào)';
+/** Vietnamese error text for missing / ambiguous tabs; names are quoted so stray spaces show. */
+export function missingTabsMessage(result){
+ const file='"'+(result.fileName||'(không đọc được tên file)')+'" (ID '+result.sheetId+')';
+ if(result.missing.length)return 'File '+file+' thiếu tab: '+quoted(result.missing)+'. Các tab hiện có: '+quoted(result.titles)+'.';
+ return 'File '+file+' có nhiều tab trùng tên sau khi chuẩn hóa: '+result.duplicates.map(d=>quoted(d.titles)).join('; ')+'. Đổi tên để mỗi tên chỉ còn một tab. Các tab hiện có: '+quoted(result.titles)+'.';
+}
 export const REPORT_HEADERS=['Ngày','Mã NV','Họ tên','Bộ phận','Giờ vào','Giờ ra','Muộn (phút)','Làm việc (phút)','Địa điểm','Trạng thái duyệt','Ghi chú','ID chấm công','Telegram ID'];
 export const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const object=(headers,row)=>Object.fromEntries(headers.map((key,i)=>[key,row[i]??'']));
@@ -167,10 +190,23 @@ async function sheetsClient(write=false,env=process.env){
   if(!res.ok)throw Error('Không truy cập được Sheet chấm công ('+res.status+'). Kiểm tra Sheets API và quyền service account.');return res.json();
  };
 }
+/**
+ * Reads the file's name and tabs, and returns the real properties of the wanted tabs.
+ * Missing or ambiguous tabs stop the run; the server log lists every tab the API returned.
+ */
+export async function resolveTabs(request,wanted,sheetId=ATTENDANCE_SHEET_ID){
+ const meta=await request(sheetId+'?fields='+encodeURIComponent('properties(title),sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))'));
+ const result=matchTabs(meta,wanted,sheetId);
+ if(result.missing.length||result.duplicates.length){
+  console.error('attendance_sheet_tabs_mismatch',{sheetId,fileName:result.fileName,tabs:result.titles,missing:result.missing,duplicates:result.duplicates,
+   tabsDetail:result.titles.map(t=>({title:t,length:t.length,nfc:t===t.normalize('NFC'),trimmed:t===t.trim()}))});
+  throw Error(missingTabsMessage(result));
+ }
+ return result.found;
+}
 export async function readRawAttendance(sheetId=ATTENDANCE_SHEET_ID){
- const request=await sheetsClient();const range=encodeURIComponent("'"+RAW_SHEET+"'!A1:C50002");
- const result=await request(sheetId+'/values/'+range+'?valueRenderOption=UNFORMATTED_VALUE');
- if((result.values||[]).length>=50002)throw Error('Kho công vượt giới hạn đọc; cần mở rộng trước khi tiếp tục.');return parseRaw(result.values||[]);
+ const request=await sheetsClient(),tabs=await resolveTabs(request,[RAW_SHEET],sheetId);
+ return parseRaw(await rawValues(request,tabs[RAW_SHEET].title,sheetId));
 }
 export async function loadAttendanceArchive(data){
  const meta=data.attendanceArchive;if(!meta?.ids?.length)return null;
@@ -192,8 +228,9 @@ export function overlayAttendance(data,archive){
   return output;
  }};
 }
-async function rawValues(request){
- const range=encodeURIComponent("'"+RAW_SHEET+"'!A1:C50002"),result=await request(ATTENDANCE_SHEET_ID+'/values/'+range+'?valueRenderOption=UNFORMATTED_VALUE');
+async function rawValues(request,title,sheetId=ATTENDANCE_SHEET_ID){
+ // The real tab title from the API (it may differ from RAW_SHEET in spaces, case or Unicode form).
+ const range=encodeURIComponent("'"+String(title).replaceAll("'","''")+"'!A1:C50002"),result=await request(sheetId+'/values/'+range+'?valueRenderOption=UNFORMATTED_VALUE');
  if((result.values||[]).length>=50002)throw Error('Kho công vượt giới hạn đọc; cần mở rộng trước khi tiếp tục.');return result.values||[];
 }
 /** Raw tab → grid; null when the tab is still empty (first sync). Anything else unreadable stops the run. */
@@ -202,7 +239,7 @@ export function parseRawOrEmpty(values){
  if(!filled.length||filled.length===1&&String(values[0]?.[0])==='ID chấm công')return null;
  return parseRaw(values);
 }
-export async function readRawSheet({request}={}){return parseRawOrEmpty(await rawValues(request||await sheetsClient()));}
+export async function readRawSheet({request}={}){request=request||await sheetsClient();const tabs=await resolveTabs(request,[RAW_SHEET]);return parseRawOrEmpty(await rawValues(request,tabs[RAW_SHEET].title));}
 async function writeTab(request,sheet,values){
  if(sheet.gridProperties.rowCount<values.length||sheet.gridProperties.columnCount<values[0].length)await request(ATTENDANCE_SHEET_ID+':batchUpdate',{requests:[{updateSheetProperties:{properties:{sheetId:sheet.sheetId,gridProperties:{rowCount:Math.max(sheet.gridProperties.rowCount,values.length),columnCount:Math.max(sheet.gridProperties.columnCount,values[0].length)}},fields:'gridProperties.rowCount,gridProperties.columnCount'}}]});
  for(let i=0;i<values.length;i+=100){const chunk=values.slice(i,i+100);await request(ATTENDANCE_SHEET_ID+':batchUpdate',{requests:[{updateCells:{start:{sheetId:sheet.sheetId,rowIndex:i,columnIndex:0},rows:chunk.map(r=>({values:r.map(v=>({userEnteredValue:typeof v==='number'?{numberValue:v}:{stringValue:String(v??'')}}))})),fields:'userEnteredValue'}}]});}
@@ -214,10 +251,8 @@ async function writeTab(request,sheet,values){
  */
 export async function syncAttendanceRange(data,range,{request}={}){
  request=request||await sheetsClient(true);
- const meta=await request(ATTENDANCE_SHEET_ID+'?fields=sheets(properties)'),getSheet=name=>meta.sheets.find(s=>s.properties.title===name)?.properties;
- const reportSheet=getSheet('Chấm công'),rawSheet=getSheet(RAW_SHEET);
- if(!reportSheet||!rawSheet)throw Error('Thiếu tab Chấm công hoặc Dữ liệu gốc. Dừng để tránh ghi nhầm.');
- const existing=parseRawOrEmpty(await rawValues(request));
+ const tabs=await resolveTabs(request,[REPORT_SHEET,RAW_SHEET]),reportSheet=tabs[REPORT_SHEET],rawSheet=tabs[RAW_SHEET];
+ const existing=parseRawOrEmpty(await rawValues(request,rawSheet.title));
  if(data.attendanceArchive?.ids?.length){if(!existing)throw Error('Sheet chưa có công đã lưu trữ trước đây. Dừng để tránh mất lịch sử.');selectArchive(existing,data.attendanceArchive);}
  const live=data.books.main.Attendance;checkGrid(live);
  const dateCol=live[0].indexOf('date'),idCol=live[0].indexOf('id'),ids=live.slice(1).filter(r=>inRange(r[dateCol],range)).map(r=>String(r[idCol]));
@@ -226,7 +261,7 @@ export async function syncAttendanceRange(data,range,{request}={}){
  await writeTab(request,reportSheet,reportRows(merged.grid,data.books.main.Employees));
  await writeTab(request,rawSheet,raw);
  // Read back every original value before allowing any deletion.
- const verified=parseRaw(await rawValues(request));
+ const verified=parseRaw(await rawValues(request,rawSheet.title));
  if(hash(verified)!==hash(merged.grid))throw Error('Đối chiếu bản gốc thất bại. Không dọn Supabase.');
  return {grid:verified,ids,synced:ids.length,added:merged.added,updated:merged.updated,unchanged:merged.unchanged,rows:verified.length-1};
 }
