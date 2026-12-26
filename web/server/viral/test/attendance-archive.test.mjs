@@ -112,17 +112,19 @@ test('upsert by attendance ID is idempotent, keeps other rows and rejects a chan
 });
 
 /** In-memory Google Sheet with the "Chấm công" and "Dữ liệu gốc" tabs. */
-function fakeSheet({corruptReadback=false}={}){
- const tabs={'Chấm công':{sheetId:1,cells:[]},'Dữ liệu gốc':{sheetId:2,cells:[]}},calls=[];
+function fakeSheet({corruptReadback=false,report='Chấm công',raw='Dữ liệu gốc',extra=[],fileName='Chấm công'}={}){
+ const tabs={[report]:{sheetId:1,cells:[]},[raw]:{sheetId:2,cells:[]}},calls=[],ranges=[];
+ extra.forEach((t,i)=>tabs[t]={sheetId:10+i,cells:[]});
  const byId=id=>Object.values(tabs).find(t=>t.sheetId===id);
  const request=async(path,body)=>{
   calls.push({path,body});
-  if(path.includes('?fields=sheets(properties)'))return {sheets:Object.entries(tabs).map(([title,t])=>({properties:{title,sheetId:t.sheetId,gridProperties:{rowCount:Math.max(1000,t.cells.length),columnCount:26}}}))};
-  if(path.includes('/values/')){const values=structuredClone(tabs['Dữ liệu gốc'].cells);if(corruptReadback&&values[2])values[2][1]='[]';return {values};}
+  if(path.includes('?fields='))return {properties:{title:fileName},sheets:Object.entries(tabs).map(([title,t])=>({properties:{title,sheetId:t.sheetId,gridProperties:{rowCount:Math.max(1000,t.cells.length),columnCount:26}}}))};
+  if(path.includes('/values/')){const tab=decodeURIComponent(path.split('/values/')[1].split('?')[0]).replace(/^'(.*)'!.*$/,'$1').replaceAll("''","'");ranges.push(tab);
+   if(!tabs[tab])throw Error('Unable to parse range: '+tab);const values=structuredClone(tabs[tab].cells);if(corruptReadback&&values[2])values[2][1]='[]';return {values};}
   for(const r of body?.requests||[])if(r.updateCells){const t=byId(r.updateCells.start.sheetId);r.updateCells.rows.forEach((row,i)=>{t.cells[r.updateCells.start.rowIndex+i]=row.values.map(v=>v.userEnteredValue.numberValue??v.userEnteredValue.stringValue);});}
   return {};
  };
- return {request,tabs,calls,raw:()=>parseRawOrEmpty(tabs['Dữ liệu gốc'].cells)};
+ return {request,tabs,calls,ranges,raw:()=>parseRawOrEmpty(tabs[raw].cells)};
 }
 
 test('sync copies only the range, twice without duplicates, and keeps earlier rows',async()=>{
@@ -159,4 +161,42 @@ test('a bad read-back stops before anything is removed; a missing archive on the
  const sheet=fakeSheet(),copied=await syncAttendanceRange(data,range,{request:sheet.request}),pruned=preparePrune(data,copied.grid,'2026-11-30',range);
  await assert.rejects(syncAttendanceRange(pruned.next,range,{request:fakeSheet().request}),/công đã lưu trữ/);
  const stale=structuredClone(copied.grid);stale[1][5]=1;assert.throws(()=>preparePrune(data,stale,'2026-11-30',range));
+});
+
+// ---- Tên tab: chuẩn hóa Unicode NFC, bỏ khoảng trắng đầu/cuối, không phân biệt hoa thường; giữ dấu ----
+import {tabKey,matchTabs,missingTabsMessage,REPORT_SHEET,RAW_SHEET,ATTENDANCE_SHEET_ID} from '../attendance-archive.mjs';
+const meta=(titles,fileName='Chấm công')=>({properties:{title:fileName},sheets:titles.map((title,i)=>({properties:{title,sheetId:i+1}}))});
+
+test('tab names match across Unicode forms, stray spaces and case, but never without accents',()=>{
+ const nfd='Dữ liệu gốc'.normalize('NFD');assert.notEqual(nfd,'Dữ liệu gốc');
+ assert.equal(tabKey(nfd),tabKey(RAW_SHEET));
+ assert.equal(tabKey('  Dữ liệu gốc  '),tabKey(RAW_SHEET));assert.equal(tabKey('DỮ LIỆU GỐC'),tabKey(RAW_SHEET));assert.equal(tabKey('chấm CÔNG\u00a0'),tabKey(REPORT_SHEET));
+ assert.notEqual(tabKey('Du lieu goc'),tabKey(RAW_SHEET),'accents are kept');assert.notEqual(tabKey('Chấm công HR'),tabKey(REPORT_SHEET));
+ const m=matchTabs(meta([' CHẤM CÔNG',nfd+' ','Tổng hợp']),[REPORT_SHEET,RAW_SHEET]);
+ assert.deepEqual(m.missing,[]);assert.equal(m.found[REPORT_SHEET].title,' CHẤM CÔNG');assert.equal(m.found[RAW_SHEET].title,nfd+' ','the real title is kept for API ranges');
+});
+
+test('missing or ambiguous tabs: message names the file, its ID, the missing tab and every tab found',()=>{
+ const m=matchTabs(meta(['Chấm công','Du lieu goc','Trang tính1'],'Chấm công 2026'),[REPORT_SHEET,RAW_SHEET]);
+ assert.deepEqual(m.missing,[RAW_SHEET]);
+ assert.equal(missingTabsMessage(m),'File "Chấm công 2026" (ID '+ATTENDANCE_SHEET_ID+') thiếu tab: "Dữ liệu gốc". Các tab hiện có: "Chấm công", "Du lieu goc", "Trang tính1".');
+ const empty=matchTabs({sheets:[]},[REPORT_SHEET]);assert.match(missingTabsMessage(empty),/thiếu tab: "Chấm công"\. Các tab hiện có: \(không có tab nào\)\./);
+ const dup=matchTabs(meta(['Chấm công','chấm công ','Dữ liệu gốc']),[REPORT_SHEET,RAW_SHEET]);
+ assert.deepEqual(dup.duplicates,[{name:REPORT_SHEET,titles:['Chấm công','chấm công ']}]);assert.match(missingTabsMessage(dup),/nhiều tab trùng tên/);
+});
+
+test('sync finds tabs written differently and reads/writes them by their real titles; a missing tab stops before writing',async()=>{
+ const report=' CHẤM CÔNG ',raw='Dữ liệu gốc'.normalize('NFD'),sheet=fakeSheet({report,raw});
+ const out=await syncAttendanceRange(rangeData(),parseRange('2026-10-01','2026-10-31'),{request:sheet.request});
+ assert.equal(out.synced,7);assert.ok(sheet.ranges.length>=2&&sheet.ranges.every(t=>t===raw),'values read from the real tab title');
+ assert.equal(sheet.tabs[report].cells.length,8,'report tab written');
+ const errors=[],original=console.error;console.error=(...a)=>errors.push(a);
+ try{
+  const bad=fakeSheet({raw:'Du lieu goc',fileName:'Chấm công 2026'});
+  await assert.rejects(syncAttendanceRange(rangeData(),parseRange('2026-10-01','2026-10-31'),{request:bad.request}),
+   new RegExp('^Error: File "Chấm công 2026" \\(ID '+ATTENDANCE_SHEET_ID+'\\) thiếu tab: "Dữ liệu gốc"\\. Các tab hiện có: "Chấm công", "Du lieu goc"\\.$'));
+  assert.ok(!bad.calls.some(c=>c.body),'nothing written');
+  const [tag,info]=errors[0];assert.equal(tag,'attendance_sheet_tabs_mismatch');
+  assert.deepEqual(info.tabs,['Chấm công','Du lieu goc']);assert.deepEqual(info.missing,[RAW_SHEET]);assert.equal(info.fileName,'Chấm công 2026');assert.equal(info.sheetId,ATTENDANCE_SHEET_ID);
+ }finally{console.error=original;}
 });
